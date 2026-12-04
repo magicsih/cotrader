@@ -416,17 +416,23 @@ func TestSnapshotMasksTheAccountNumber(t *testing.T) {
 	}
 }
 
-func TestCalendarFindsTheCurrentSession(t *testing.T) {
+// A day order is accepted in every session Toss runs, not only the regular
+// one, so each of them counts as open and only the gaps between them do not.
+func TestCalendarIsOpenInEverySession(t *testing.T) {
 	client := newClient(t, settings(false), &stub{handler: func(w http.ResponseWriter, _ *http.Request, _ string) {
 		ok(w, map[string]any{
 			"2026-09-11": map[string]any{"date": "2026-09-11",
 				"regularMarket": map[string]string{
 					"startTime": "2026-09-11T13:30:00Z", "endTime": "2026-09-11T20:00:00Z"}},
 			"2026-09-14": map[string]any{"date": "2026-09-14",
+				"dayMarket": map[string]string{
+					"startTime": "2026-09-14T00:00:00Z", "endTime": "2026-09-14T07:50:00Z"},
 				"preMarket": map[string]string{
 					"startTime": "2026-09-14T08:00:00Z", "endTime": "2026-09-14T13:30:00Z"},
 				"regularMarket": map[string]string{
-					"startTime": "2026-09-14T13:30:00Z", "endTime": "2026-09-14T20:00:00Z"}},
+					"startTime": "2026-09-14T13:30:00Z", "endTime": "2026-09-14T20:00:00Z"},
+				"afterMarket": map[string]string{
+					"startTime": "2026-09-14T20:00:00Z", "endTime": "2026-09-14T23:50:00Z"}},
 		})
 	}})
 	calendar, err := client.Calendar(context.Background())
@@ -435,19 +441,20 @@ func TestCalendarFindsTheCurrentSession(t *testing.T) {
 	}
 	cases := []struct {
 		at   string
-		name string
-		ok   bool
+		open bool
 	}{
-		{"2026-09-14T14:00:00Z", RegularMarket, true},
-		{"2026-09-14T09:00:00Z", "preMarket", true},
-		{"2026-09-14T20:00:00Z", "", false}, // the end is exclusive
-		{"2026-09-13T14:00:00Z", "", false}, // a weekend has no session
+		{"2026-09-14T03:00:00Z", true},  // day market
+		{"2026-09-14T09:00:00Z", true},  // pre-market
+		{"2026-09-14T14:00:00Z", true},  // regular
+		{"2026-09-14T21:00:00Z", true},  // after-market
+		{"2026-09-14T07:55:00Z", false}, // the gap between day market and pre-market
+		{"2026-09-14T23:50:00Z", false}, // the end is exclusive
+		{"2026-09-13T14:00:00Z", false}, // a weekend has no session
 	}
 	for _, c := range cases {
 		at, _ := time.Parse(time.RFC3339, c.at)
-		name, _, found := calendar.Session(at)
-		if found != c.ok || name != c.name {
-			t.Errorf("%s: %q, %v; want %q, %v", c.at, name, found, c.name, c.ok)
+		if got := calendar.Open(at); got != c.open {
+			t.Errorf("%s: %v; want %v", c.at, got, c.open)
 		}
 	}
 }
