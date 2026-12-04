@@ -18,6 +18,7 @@ import (
 	"github.com/magicsih/cotrader/internal/store"
 	"github.com/magicsih/cotrader/internal/store/storetest"
 	"github.com/magicsih/cotrader/internal/telegram"
+	"github.com/magicsih/cotrader/internal/toss"
 	"github.com/magicsih/cotrader/internal/transfers"
 	"github.com/magicsih/cotrader/internal/upbit"
 	"github.com/shopspring/decimal"
@@ -183,6 +184,57 @@ func TestPreviewHidesTheSendButtonWhileAnythingIsWrong(t *testing.T) {
 	})
 	if !mentions(s, "주문이 꺼져 있습니다") {
 		t.Error("주문 차단 경고가 표시되지 않았습니다")
+	}
+}
+
+// Toss takes a day order in any session, so the preview must not hold one back
+// for the regular session. Only a closed market, where Toss refuses the order,
+// is a reason not to send.
+func TestTossPreviewAcceptsEveryOpenSession(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/oauth2/token" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "token", "expires_in": 3600})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{
+			"2026-09-14": map[string]any{"date": "2026-09-14",
+				"dayMarket": map[string]string{
+					"startTime": "2026-09-14T00:00:00Z", "endTime": "2026-09-14T07:50:00Z"},
+				"preMarket": map[string]string{
+					"startTime": "2026-09-14T08:00:00Z", "endTime": "2026-09-14T13:30:00Z"},
+				"regularMarket": map[string]string{
+					"startTime": "2026-09-14T13:30:00Z", "endTime": "2026-09-14T20:00:00Z"},
+				"afterMarket": map[string]string{
+					"startTime": "2026-09-14T20:00:00Z", "endTime": "2026-09-14T23:50:00Z"}},
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	settings := &config.Settings{TossClientID: "client-id", TossClientSecret: "client-secret"}
+
+	cases := []struct {
+		name string
+		at   time.Time
+		open bool
+	}{
+		{"데이마켓", time.Date(2026, 9, 14, 3, 0, 0, 0, time.UTC), true},
+		{"프리마켓", time.Date(2026, 9, 14, 9, 0, 0, 0, time.UTC), true},
+		{"정규장", time.Date(2026, 9, 14, 14, 0, 0, 0, time.UTC), true},
+		{"애프터마켓", time.Date(2026, 9, 14, 21, 0, 0, 0, time.UTC), true},
+		{"장 사이 공백", time.Date(2026, 9, 14, 7, 55, 0, 0, time.UTC), false},
+	}
+	for _, c := range cases {
+		// A fresh client per case, so the per-second pacing of repeat calls
+		// does not slow the test down.
+		client := toss.New(settings, toss.Options{BaseURL: srv.URL, HTTP: srv.Client()})
+		a := &App{Accounts: &accounts.Service{Toss: client}, Now: func() time.Time { return c.at }}
+		warnings := a.sessionWarnings(context.Background())
+		if c.open && len(warnings) > 0 {
+			t.Errorf("%s: 열린 세션인데 경고가 있습니다: %v", c.name, warnings)
+		}
+		if !c.open && (len(warnings) != 1 || !strings.Contains(warnings[0], "열려 있지 않습니다")) {
+			t.Errorf("%s: 닫힌 시장 경고가 없습니다: %v", c.name, warnings)
+		}
 	}
 }
 

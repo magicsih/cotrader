@@ -12,7 +12,6 @@ import (
 	"github.com/magicsih/cotrader/internal/market"
 	"github.com/magicsih/cotrader/internal/store"
 	"github.com/magicsih/cotrader/internal/telegram"
-	"github.com/magicsih/cotrader/internal/toss"
 	"github.com/magicsih/cotrader/internal/upbit"
 	"github.com/shopspring/decimal"
 )
@@ -348,7 +347,9 @@ func buyFee(side market.Side, chance *upbit.Chance) decimal.Decimal {
 	return chance.Fee(market.Buy)
 }
 
-// sessionWarnings reports a closed US session, where a day order is refused.
+// sessionWarnings reports a closed US market, where a day order is refused.
+// Any open session will take the order, so day market, pre-market and
+// after-market pass as freely as the regular session.
 func (a *App) sessionWarnings(ctx context.Context) []string {
 	if a.Accounts.Toss == nil {
 		return []string{"토스증권이 연결되어 있지 않습니다"}
@@ -357,12 +358,8 @@ func (a *App) sessionWarnings(ctx context.Context) []string {
 	if err != nil {
 		return []string{"거래 세션을 확인하지 못했습니다: " + err.Error()}
 	}
-	name, _, open := calendar.Session(a.now())
-	switch {
-	case !open:
+	if !calendar.Open(a.now()) {
 		return []string{"미국 시장이 열려 있지 않습니다. DAY 지정가는 세션 중에만 접수됩니다"}
-	case name != toss.RegularMarket:
-		return []string{"정규장이 아닌 " + name + " 시간입니다. 체결과 호가가 정규장과 다릅니다"}
 	}
 	return nil
 }

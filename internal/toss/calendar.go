@@ -10,10 +10,8 @@ import (
 )
 
 // sessionNames are the trading windows of a US day, in the order Toss reports.
+// A day order is accepted in any of them.
 var sessionNames = []string{"dayMarket", "preMarket", "regularMarket", "afterMarket"}
-
-// RegularMarket is the session a day order is meant for.
-const RegularMarket = "regularMarket"
 
 // window is one trading session.
 type window struct {
@@ -30,11 +28,12 @@ type Day struct {
 // Calendar is the US trading calendar, keyed the way Toss keys it.
 type Calendar map[string]Day
 
-// Session reports which trading window at falls inside.
+// Open reports whether at falls inside any trading session of the day: day
+// market, pre-market, regular or after-market.
 //
 // Toss day orders are rejected outside a session, so the preview warns before
 // the operator commits to a ladder that cannot be placed.
-func (c Calendar) Session(at time.Time) (name, date string, ok bool) {
+func (c Calendar) Open(at time.Time) bool {
 	for _, day := range c {
 		if day.Date == "" {
 			continue
@@ -50,11 +49,11 @@ func (c Calendar) Session(at time.Time) (name, date string, ok bool) {
 				continue
 			}
 			if !at.Before(start) && at.Before(end) {
-				return candidate, day.Date, true
+				return true
 			}
 		}
 	}
-	return "", "", false
+	return false
 }
 
 // UnmarshalJSON keeps each day's named sessions alongside its date.
