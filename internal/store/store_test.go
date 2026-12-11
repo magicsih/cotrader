@@ -13,6 +13,7 @@ import (
 	"github.com/magicsih/cotrader/internal/market"
 	"github.com/magicsih/cotrader/internal/store"
 	"github.com/magicsih/cotrader/internal/store/storetest"
+	"github.com/pressly/goose/v3"
 	"github.com/shopspring/decimal"
 )
 
@@ -123,6 +124,31 @@ func TestDecimalsSurviveTheRoundTrip(t *testing.T) {
 	}
 }
 
+func TestOrderWeightDefaultsForExistingLadders(t *testing.T) {
+	ctx := context.Background()
+	db := fresh(t)
+	if err := goose.DownToContext(ctx, db.SQL(), "migrations", 1); err != nil {
+		t.Fatalf("이전 스키마 준비 실패: %v", err)
+	}
+	id := ids.New()
+	if _, err := db.SQL().ExecContext(ctx, `
+		INSERT INTO ladders (id, venue, symbol, side, status, entry_field, entry_value, reason, created_at, updated_at)
+		VALUES (?, ?, 'KRW-SOL', ?, ?, '', '', '', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))`,
+		id, market.Upbit, market.Sell, ladder.StateDraft); err != nil {
+		t.Fatalf("이전 초안 저장 실패: %v", err)
+	}
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("기존 데이터 마이그레이션 실패: %v", err)
+	}
+	loaded, err := db.Ladder(ctx, id)
+	if err != nil {
+		t.Fatalf("이전 초안 조회 실패: %v", err)
+	}
+	if loaded.Weight != ladder.WeightUniform {
+		t.Errorf("이전 초안 비중 %q, want %q", loaded.Weight, ladder.WeightUniform)
+	}
+}
+
 func TestSaveLadderReplacesInPlace(t *testing.T) {
 	ctx := context.Background()
 	db := fresh(t)
@@ -131,6 +157,7 @@ func TestSaveLadderReplacesInPlace(t *testing.T) {
 		t.Fatalf("저장 실패: %v", err)
 	}
 	l.State = ladder.StateOpen
+	l.Weight = ladder.WeightDecreasing
 	l.MessageID = sql.NullInt64{Int64: 4242, Valid: true}
 	if err := db.SaveLadder(ctx, l); err != nil {
 		t.Fatalf("갱신 실패: %v", err)
@@ -139,7 +166,7 @@ func TestSaveLadderReplacesInPlace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("조회 실패: %v", err)
 	}
-	if loaded.State != ladder.StateOpen || loaded.MessageID.Int64 != 4242 {
+	if loaded.State != ladder.StateOpen || loaded.MessageID.Int64 != 4242 || loaded.Weight != ladder.WeightDecreasing {
 		t.Errorf("갱신이 반영되지 않았습니다: %+v", loaded)
 	}
 	if _, err := db.Ladder(ctx, "없는-아이디"); !errors.Is(err, store.ErrNotFound) {

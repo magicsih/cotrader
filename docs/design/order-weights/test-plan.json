@@ -1,0 +1,26 @@
+{
+  "designVersion": 1,
+  "approval": {
+    "date": "2026-12-11",
+    "decision": "승인",
+    "issue": 32
+  },
+  "baselineCommit": "73bba3c0cc17c4feba6e63ba638ca25380980d11",
+  "level": "L1",
+  "environment": ["dev"],
+  "features": [
+    "토스증권 및 업비트 분할매수·분할매도의 세 가지 비중",
+    "호가 병합 후 비중 계산, 수수료와 주문 단위 및 총량 한도",
+    "최소 주문 오류와 적용 가능한 분할 수 제안",
+    "텔레그램 비중 변경, 초안 저장 및 재조회, 이전 비중의 전송 버튼 차단",
+    "마이그레이션과 기존 초안의 균일비중"
+  ],
+  "execution": [
+    "Go 계산 단위 테스트와 격리 MySQL·텔레그램 대체 서버를 이용한 흐름 테스트",
+    "gofmt, go vet, 저장소 PR CI"
+  ],
+  "release": {
+    "targets": [],
+    "endpoint": "ready-pr-and-ci"
+  }
+}

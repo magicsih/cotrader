@@ -280,17 +280,6 @@ func prefixOf(symbol string) string {
 	return ""
 }
 
-// Divide splits value into n parts truncated to the venue's quantity unit and
-// returns one part together with the leftover that did not divide evenly.
-// The caller decides which rung absorbs the leftover.
-func Divide(value decimal.Decimal, n int, v Venue) (each, leftover decimal.Decimal) {
-	if n <= 0 || value.Sign() <= 0 {
-		return decimal.Zero, decimal.Zero
-	}
-	each, _ = value.QuoRem(decimal.NewFromInt(int64(n)), places(v))
-	return each, value.Sub(each.Mul(decimal.NewFromInt(int64(n))))
-}
-
 // Side is the direction of an order.
 type Side string
 

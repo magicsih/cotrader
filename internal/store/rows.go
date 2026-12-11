@@ -21,6 +21,7 @@ type Ladder struct {
 	StartPct  decimal.Decimal
 	EndPct    decimal.Decimal
 	Rungs     int
+	Weight    ladder.Weight
 	Total     decimal.Decimal
 	State     ladder.State
 
@@ -48,6 +49,7 @@ func (l *Ladder) Spec(fee decimal.Decimal) ladder.Spec {
 		StartPct: l.StartPct,
 		EndPct:   l.EndPct,
 		Rungs:    l.Rungs,
+		Weight:   l.Weight,
 		Total:    l.Total,
 		Fee:      fee,
 	}

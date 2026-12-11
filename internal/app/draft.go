@@ -27,11 +27,6 @@ var (
 	rungChoices  = []int{3, 5, 10, 15, 20}
 )
 
-// previewChecks is how many rungs are validated against the exchange before
-// sending. The nearest and furthest rung bracket the price and size range, so
-// checking both catches a limit the whole ladder would trip on.
-const previewChecks = 2
-
 func basisPoints(value int) decimal.Decimal {
 	return decimal.NewFromInt(int64(value)).Shift(-4)
 }
@@ -105,6 +100,18 @@ func (a *App) setField(ctx context.Context, messageID int64, short, field, value
 		}
 		draft.Clear("rungs")
 		draft.Rungs = count
+	case "fit":
+		count, convErr := strconv.Atoi(value)
+		if convErr != nil || count < 1 || count >= draft.Rungs || draft.Step() != "preview" || draft.EntryField != "" {
+			return nil
+		}
+		draft.Rungs = count
+	case "w":
+		weight := ladder.Weight(value)
+		if value == "" || !weight.Valid() || weight == draft.Weight.OrDefault() {
+			return nil
+		}
+		draft.Weight = weight
 	case "q":
 		if err := a.setTotal(ctx, draft, value); err != nil {
 			return a.show(ctx, messageID, a.errorScreen(err))

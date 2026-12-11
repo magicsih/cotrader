@@ -17,7 +17,7 @@ import (
 var ErrNotFound = errors.New("찾을 수 없습니다")
 
 const ladderColumns = `id, venue, symbol, side, basis, base_price, start_pct, end_pct, rungs,
-	total, status, message_id, entry_field, entry_value, reason, created_at, updated_at`
+	weight_mode, total, status, message_id, entry_field, entry_value, reason, created_at, updated_at`
 
 const orderColumns = `id, ladder_id, rung, price, quantity, status, broker_id, submitted_at,
 	filled_quantity, filled_amount, costs, costs_final, notified_quantity, reason, created_at, updated_at`
@@ -31,15 +31,15 @@ func (d *DB) SaveLadder(ctx context.Context, l *Ladder) error {
 	l.UpdatedAt = now
 	_, err := d.sql.ExecContext(ctx, `
 		INSERT INTO ladders (`+ladderColumns+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON DUPLICATE KEY UPDATE
 			venue=VALUES(venue), symbol=VALUES(symbol), side=VALUES(side), basis=VALUES(basis),
 			base_price=VALUES(base_price), start_pct=VALUES(start_pct), end_pct=VALUES(end_pct),
-			rungs=VALUES(rungs), total=VALUES(total), status=VALUES(status),
+			rungs=VALUES(rungs), weight_mode=VALUES(weight_mode), total=VALUES(total), status=VALUES(status),
 			message_id=VALUES(message_id), entry_field=VALUES(entry_field),
 			entry_value=VALUES(entry_value), reason=VALUES(reason), updated_at=VALUES(updated_at)`,
 		l.ID, l.Venue, l.Symbol, l.Side, l.Basis, l.BasePrice, l.StartPct, l.EndPct, l.Rungs,
-		l.Total, l.State, l.MessageID, l.EntryField, l.EntryValue, l.Reason, l.CreatedAt, l.UpdatedAt)
+		l.Weight.OrDefault(), l.Total, l.State, l.MessageID, l.EntryField, l.EntryValue, l.Reason, l.CreatedAt, l.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("사다리 저장 실패: %w", err)
 	}
@@ -49,7 +49,7 @@ func (d *DB) SaveLadder(ctx context.Context, l *Ladder) error {
 func scanLadder(row interface{ Scan(...any) error }) (*Ladder, error) {
 	var l Ladder
 	err := row.Scan(&l.ID, &l.Venue, &l.Symbol, &l.Side, &l.Basis, &l.BasePrice, &l.StartPct,
-		&l.EndPct, &l.Rungs, &l.Total, &l.State, &l.MessageID, &l.EntryField, &l.EntryValue,
+		&l.EndPct, &l.Rungs, &l.Weight, &l.Total, &l.State, &l.MessageID, &l.EntryField, &l.EntryValue,
 		&l.Reason, &l.CreatedAt, &l.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound

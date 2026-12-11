@@ -31,7 +31,8 @@ type Spec struct {
 	StartPct decimal.Decimal
 	EndPct   decimal.Decimal
 
-	Rungs int
+	Rungs  int
+	Weight Weight
 	// Total is the quantity to sell, or the cash to spend when buying.
 	Total decimal.Decimal
 	// Fee is the commission the venue adds on top of a purchase, so 0.0005
@@ -42,11 +43,9 @@ type Spec struct {
 	Fee decimal.Decimal
 }
 
-// budget is the cash a buy ladder may turn into order amounts. Spending the
-// whole balance would leave nothing to hold the commission with, and the rung
-// that runs out is always the last one: the shortfall is the fee on the whole
-// budget, which stays smaller than a single rung until the ladder passes 1/Fee
-// steps. The division truncates so the budget can never round up past Total.
+// budget is the cash a buy ladder may turn into order amounts. The
+// venue also holds the commission on each purchase. The division truncates so
+// the combined orders and commission can never round up past Total.
 func (s Spec) budget() decimal.Decimal {
 	if s.Side != market.Buy || s.Fee.Sign() <= 0 {
 		return s.Total
@@ -156,39 +155,28 @@ func (s Spec) Validate() error {
 	if s.Total.Sign() <= 0 {
 		return fmt.Errorf("주문 총량은 0보다 커야 합니다")
 	}
+	if !s.Weight.Valid() {
+		return fmt.Errorf("알 수 없는 주문 비중입니다: %q", s.Weight)
+	}
 	if s.Fee.Sign() < 0 {
 		return fmt.Errorf("수수료율은 음수일 수 없습니다")
 	}
 	return nil
 }
 
-// MaxRungs is how many rungs the spec's budget or holding can actually carry
-// once the venue's minimum order size is applied. The Telegram keyboard uses
-// it to hide rung counts that would be rejected.
-func MaxRungs(spec Spec) int {
-	if spec.Base.Sign() <= 0 || spec.Total.Sign() <= 0 || !spec.Venue.Valid() {
+// MaxRungs finds the highest requested count up to limit that Build accepts.
+// Rounding and tick collisions can make adjacent counts behave differently.
+func MaxRungs(spec Spec, limit int) int {
+	spec.Rungs = min(limit, maxRungs)
+	if spec.Validate() != nil {
 		return 0
 	}
-	start, _ := spec.bounds()
-	start = market.PriceTick(start, spec.Venue, spec.Side.Rounding())
-	if start.Sign() <= 0 {
-		return 0
+	for ; spec.Rungs > 0; spec.Rungs-- {
+		if _, err := Build(spec); err == nil {
+			return spec.Rungs
+		}
 	}
-	// The rung nearest Base is the binding one: for a sell it carries the
-	// lowest price and so the largest minimum quantity, and for a buy it
-	// carries the highest price and so the largest minimum cash.
-	need := market.MinQuantity(start, spec.Venue)
-	if need.Sign() <= 0 {
-		return 0
-	}
-	budget := spec.budget()
-	if spec.Side == market.Buy {
-		need = need.Mul(start)
-	} else {
-		budget = market.RoundQuantity(budget, spec.Venue)
-	}
-	count, _ := budget.QuoRem(need, 0)
-	return min(int(count.IntPart()), maxRungs)
+	return 0
 }
 
 // Build prices and sizes the ladder. Rungs are ordered from the price nearest
@@ -253,81 +241,73 @@ func snap(raw []decimal.Decimal, venue market.Venue, mode market.Rounding) []dec
 	return out
 }
 
-// size splits the total across the priced rungs. A sell divides the quantity
-// evenly; a buy divides the cash evenly, which buys more shares at the lower
-// prices and pulls the average cost down. The buy divides its budget rather
-// than the whole total, so the commission the venue holds on top still fits.
-//
-// Rounding to whole tradable units always leaves something over, and it is
-// handed out from the far end of the ladder inwards: the cheapest rung on a
-// buy, the dearest on a sell. That is the end that improves the fill, and
-// spreading it one unit at a time stops any single rung from swelling. On
-// Toss, where a share is indivisible, piling the remainder onto one rung put
-// a quarter of a 20-rung buy on its most expensive price.
+// size splits purchase cash or sale quantity across the distinct prices.
 func size(spec Spec, prices []decimal.Decimal) ([]Rung, error) {
 	rungs := make([]Rung, len(prices))
 	for i, price := range prices {
 		rungs[i] = Rung{Index: i, Price: price}
 	}
 
+	totalWeight := decimal.NewFromInt(spec.Weight.sum(len(rungs)))
 	if spec.Side == market.Sell {
-		total := market.RoundQuantity(spec.Total, spec.Venue)
-		each, leftover := market.Divide(total, len(prices), spec.Venue)
-		for i := range rungs {
-			rungs[i].Quantity = each
-		}
-		spreadQuantity(rungs, leftover, spec.Venue)
+		sizeSell(spec, rungs, totalWeight)
 	} else {
 		budget := spec.budget()
-		per := budget.DivRound(decimal.NewFromInt(int64(len(prices))), divPlaces)
 		spent := decimal.Zero
 		for i := range rungs {
-			rungs[i].Quantity = market.QuantityFor(per, rungs[i].Price, spec.Venue)
+			weight := decimal.NewFromInt(spec.Weight.part(i, len(rungs)))
+			// Divide by price times total weight so only the tradeable
+			// quantity is rounded, even when the cash share repeats.
+			rungs[i].Quantity = market.QuantityFor(
+				budget.Mul(weight), rungs[i].Price.Mul(totalWeight), spec.Venue)
 			spent = spent.Add(rungs[i].Amount())
 		}
 		spreadCash(rungs, budget.Sub(spent), spec.Venue)
 	}
 
-	for _, r := range rungs {
-		if !market.OrderSizeValid(r.Quantity, r.Price, spec.Venue) {
-			return nil, fmt.Errorf(
-				"%d번째 단계가 %s 최소 주문 조건에 미달합니다. 분할을 %d개 이하로 줄이세요",
-				r.Index+1, spec.Venue.Label(), MaxRungs(spec))
+	for _, rung := range rungs {
+		if !market.OrderSizeValid(rung.Quantity, rung.Price, spec.Venue) {
+			return nil, fmt.Errorf("%d번째 단계가 %s 최소 주문 조건에 미달합니다",
+				rung.Index+1, spec.Venue.Label())
 		}
 	}
 	return rungs, nil
 }
 
-// spreadQuantity hands leftover quantity out one unit at a time, from the rung
-// furthest from Base inwards. Divide leaves under one unit per rung, so a
-// single pass always exhausts it.
-func spreadQuantity(rungs []Rung, leftover decimal.Decimal, venue market.Venue) {
-	step := market.Unit(venue)
-	for i := len(rungs) - 1; i >= 0 && leftover.GreaterThanOrEqual(step); i-- {
-		rungs[i].Quantity = rungs[i].Quantity.Add(step)
-		leftover = leftover.Sub(step)
-	}
-}
-
-// spreadCash spends what the even split could not, buying one unit at a time
-// starting at the cheapest rung. A full pass costs the sum of the rung prices
-// and the unspent cash is below that, so this settles in a pass or two; the
-// loop ends as soon as a pass can afford nothing.
+// spreadCash buys extra units cheapest first. It groups complete passes so a
+// wide price range cannot need millions of iterations to spend the remainder.
 func spreadCash(rungs []Rung, cash decimal.Decimal, venue market.Venue) {
 	step := market.Unit(venue)
-	for {
-		bought := false
-		for i := len(rungs) - 1; i >= 0; i-- {
-			cost := rungs[i].Price.Mul(step)
-			if cost.GreaterThan(cash) {
-				continue
+	type pricedUnit struct {
+		index int
+		cost  decimal.Decimal
+	}
+	active := make([]pricedUnit, 0, len(rungs))
+	for i := len(rungs) - 1; i >= 0; i-- {
+		cost := rungs[i].Price.Mul(step)
+		if cost.LessThanOrEqual(cash) {
+			active = append(active, pricedUnit{index: i, cost: cost})
+		}
+	}
+	for len(active) > 0 {
+		passCost := decimal.Zero
+		for _, unit := range active {
+			passCost = passCost.Add(unit.cost)
+		}
+		passes, remainder := cash.QuoRem(passCost, 0)
+		units := passes.Mul(step)
+		next := active[:0]
+		for _, unit := range active {
+			quantity := units
+			if unit.cost.LessThanOrEqual(remainder) {
+				quantity = quantity.Add(step)
+				remainder = remainder.Sub(unit.cost)
+				next = append(next, unit)
 			}
-			rungs[i].Quantity = rungs[i].Quantity.Add(step)
-			cash, bought = cash.Sub(cost), true
+			rungs[unit.index].Quantity = rungs[unit.index].Quantity.Add(quantity)
 		}
-		if !bought {
-			return
-		}
+		// A price skipped in the partial pass stays unaffordable.
+		active, cash = next, remainder
 	}
 }
 

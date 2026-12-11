@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/magicsih/cotrader/internal/accounts"
+	"github.com/magicsih/cotrader/internal/broker"
 	"github.com/magicsih/cotrader/internal/config"
 	"github.com/magicsih/cotrader/internal/ids"
 	"github.com/magicsih/cotrader/internal/ladder"
@@ -315,6 +317,174 @@ func TestImpossibleSplitOffersTheLargestWorkableCount(t *testing.T) {
 	}
 }
 
+type recordingExchange struct {
+	orders.Exchange
+	requests []broker.OrderRequest
+}
+
+func (e *recordingExchange) Place(_ context.Context, request broker.OrderRequest) (string, error) {
+	e.requests = append(e.requests, request)
+	return "test-" + request.ID, nil
+}
+
+func TestPreviewWeightIsSavedAndUsedForSubmission(t *testing.T) {
+	for _, side := range []market.Side{market.Buy, market.Sell} {
+		t.Run(string(side), func(t *testing.T) {
+			ctx := context.Background()
+			a, db, _ := harness(t)
+			a.Settings.Orders[market.Upbit] = true
+			a.Settings.UpbitCotrader = config.Keys{AccessKey: "test-access", SecretKey: "test-secret"}
+			upbitStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/v1/orders/chance":
+					_, _ = fmt.Fprint(w, `{"bid_fee":"0.0005","market":{"state":"active","order_sides":["bid","ask"],"bid_types":["limit"],"ask_types":["limit"]}}`)
+				case "/v1/orders/test":
+					_, _ = fmt.Fprint(w, `{}`)
+				default:
+					t.Errorf("예상하지 않은 업비트 요청 %s", r.URL.Path)
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(upbitStub.Close)
+			a.Accounts.Cotrader = upbit.NewTrading(a.Settings, &upbit.Limiter{}, upbit.Options{
+				BaseURL: upbitStub.URL, HTTP: upbitStub.Client(),
+			})
+			exchange := &recordingExchange{}
+			a.Orders.Exchanges[market.Upbit] = exchange
+
+			draft := draftAt(t, db, "preview")
+			draft.Side, draft.Rungs = side, 3
+			draft.Total = dec(t, "6")
+			if side == market.Buy {
+				draft.Total = dec(t, "60030")
+			}
+			if err := db.SaveLadder(ctx, draft); err != nil {
+				t.Fatal(err)
+			}
+
+			press := func(data string) {
+				t.Helper()
+				if err := a.onButton(ctx, &telegram.CallbackQuery{
+					Data: data, Message: &telegram.Message{MessageID: 1234, Date: a.now().Unix()},
+				}); err != nil {
+					t.Fatalf("버튼 %s 처리 실패: %v", data, err)
+				}
+			}
+			sendButton := func(s screen) string {
+				t.Helper()
+				var data string
+				walk(t, s, func(callback string) {
+					if strings.HasPrefix(callback, "go:") {
+						data = callback
+					}
+				})
+				if data == "" {
+					t.Fatal("전송 버튼이 없습니다")
+				}
+				return data
+			}
+
+			uniform, err := a.previewScreen(ctx, draft)
+			if err != nil {
+				t.Fatal(err)
+			}
+			press("l:" + compact(draft.ID) + ":w:increasing")
+			loaded, err := db.Ladder(ctx, draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.Weight != ladder.WeightIncreasing || loaded.Rungs != 3 || !loaded.Total.Equal(draft.Total) {
+				t.Fatalf("비중 변경에서 초안이 잘못 저장되었습니다: %+v", loaded)
+			}
+			press(sendButton(uniform))
+			rows, err := db.Orders(ctx, draft.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 0 || len(exchange.requests) != 0 {
+				t.Fatal("이전 비중의 전송 버튼으로 주문이 생성되었습니다")
+			}
+
+			preview, err := a.previewScreen(ctx, loaded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !mentions(preview, "증가비중") || countRows(preview) != 3 {
+				t.Fatal("변경한 비중의 3단계 미리보기가 없습니다")
+			}
+			press(sendButton(preview))
+			if len(exchange.requests) != 3 {
+				t.Fatalf("전송 요청 %d건, want 3", len(exchange.requests))
+			}
+			for i, req := range exchange.requests {
+				if side == market.Sell {
+					if !req.Quantity.Equal(decimal.NewFromInt(int64(i + 1))) {
+						t.Errorf("매도 %d단계 수량 %s", i+1, req.Quantity)
+					}
+				} else if amount := req.Price.Mul(req.Quantity); amount.Sub(decimal.NewFromInt(int64(i+1) * 10000)).Abs().GreaterThan(dec(t, "0.01")) {
+					t.Errorf("매수 %d단계 금액 %s", i+1, amount)
+				}
+			}
+		})
+	}
+}
+
+func TestWeightedPreviewAlsoChecksInteriorAmountExtreme(t *testing.T) {
+	spec := ladder.Spec{
+		Venue: market.Upbit, Symbol: "KRW-SOL", Side: market.Sell,
+		Base: dec(t, "100000"), EndPct: dec(t, "2"), Rungs: 3,
+		Weight: ladder.WeightDecreasing, Total: dec(t, "6"),
+	}
+	plan, err := ladder.Build(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rungs := plan.Rungs
+	checks := appendAmountExtremes([]ladder.Rung{rungs[0], rungs[2]}, rungs)
+	if len(checks) != 3 || checks[2].Index != 1 {
+		t.Fatalf("가운데 단계의 최대 금액이 확인 대상에 없습니다: %+v", checks)
+	}
+}
+
+func TestSmallerWeightedSplitKeepsTotal(t *testing.T) {
+	ctx := context.Background()
+	a, db, _ := harness(t)
+	draft := draftAt(t, db, "preview")
+	draft.Venue, draft.Symbol = market.Toss, "QQQ"
+	draft.Weight, draft.Rungs, draft.Total = ladder.WeightDecreasing, 5, dec(t, "6")
+	if err := db.SaveLadder(ctx, draft); err != nil {
+		t.Fatal(err)
+	}
+	s, err := a.previewScreen(ctx, draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var suggestion string
+	for _, row := range s.keyboard {
+		for _, button := range row {
+			if button["text"] == "4분할로 바꾸기" {
+				suggestion, _ = button["callback_data"].(string)
+			}
+		}
+	}
+	if suggestion == "" {
+		t.Fatalf("같은 비중에서 가능한 4분할 제안이 없습니다: %+v", s.blocks)
+	}
+	if err := a.onButton(ctx, &telegram.CallbackQuery{
+		Data: suggestion, Message: &telegram.Message{MessageID: 1234},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := db.Ladder(ctx, draft.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Rungs != 4 || loaded.Weight != draft.Weight || !loaded.Total.Equal(draft.Total) {
+		t.Fatalf("분할 제안 적용에서 비중 또는 총량이 달라졌습니다: %+v", loaded)
+	}
+}
+
 // A button drawn before this process started was priced against balances and
 // settings that may since have changed, so it must not place an order.
 func TestStaleButtonDoesNotSubmit(t *testing.T) {
@@ -323,7 +493,7 @@ func TestStaleButtonDoesNotSubmit(t *testing.T) {
 	draft := draftAt(t, db, "preview")
 
 	stale := &telegram.Message{MessageID: 1234, Date: a.startedAt - 60}
-	if err := a.submitDraft(context.Background(), 1234, compact(draft.ID), stale); err != nil {
+	if err := a.submitDraft(context.Background(), 1234, compact(draft.ID), "", stale); err != nil {
 		t.Fatalf("전송 처리 실패: %v", err)
 	}
 	rows, err := db.Orders(context.Background(), draft.ID)
