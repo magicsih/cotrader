@@ -119,17 +119,40 @@ func (a *App) offsetScreen(draft *store.Ladder, which string) screen {
 }
 
 func (a *App) rungsScreen(draft *store.Ladder) screen {
-	blocks := []telegram.Block{header(draft), telegram.Paragraph("몇 개로 나눌까요?")}
+	blocks := []telegram.Block{
+		header(draft),
+		telegram.Paragraph("주문 비중과 분할 수를 고르세요."),
+		telegram.Footer("증가비중은 기준가에서 멀수록 더 많이 배정합니다. 감소비중은 기준가에 가까울수록 더 많이 배정합니다."),
+	}
 	var buttons []telegram.Button
 	for _, count := range rungChoices {
 		buttons = append(buttons, telegram.Action(fmt.Sprintf("%d분할", count),
 			fmt.Sprintf("l:%s:n:%d", compact(draft.ID), count)))
 	}
-	keyboard := telegram.Grid(3, buttons...)
+	keyboard := telegram.Keyboard{weightRow(draft)}
+	keyboard = append(keyboard, telegram.Grid(3, buttons...)...)
 	keyboard = append(keyboard, backRow(draft, "end"))
-	blocks = append(blocks, telegram.Footer(
-		"최소 주문 조건에 걸리는 분할 수는 미리보기에서 알려드립니다."))
 	return view(blocks, keyboard)
+}
+
+func weightRow(draft *store.Ladder) []telegram.Button {
+	buttons := make([]telegram.Button, 0, 3)
+	selected := draft.Weight.OrDefault()
+	for _, weight := range []ladder.Weight{ladder.WeightUniform, ladder.WeightIncreasing, ladder.WeightDecreasing} {
+		label := weight.Label()
+		if weight == selected {
+			label = "✓ " + label
+		}
+		buttons = append(buttons, telegram.Action(label, fmt.Sprintf("l:%s:w:%s", compact(draft.ID), weight)))
+	}
+	return buttons
+}
+
+func changeOrderRow(draft *store.Ladder) []telegram.Button {
+	return telegram.Row(
+		telegram.Action("분할 수 변경", fmt.Sprintf("l:%s:back:rungs", compact(draft.ID))),
+		telegram.Action("총량 변경", fmt.Sprintf("l:%s:back:total", compact(draft.ID))),
+	)
 }
 
 func (a *App) totalScreen(ctx context.Context, draft *store.Ladder) (screen, error) {
@@ -201,13 +224,13 @@ func (a *App) previewScreen(ctx context.Context, draft *store.Ladder) (screen, e
 			header(draft),
 			telegram.Heading("이 설정으로는 주문할 수 없습니다"),
 			telegram.Paragraph("수수료율을 확인하지 못해 매수 금액을 나눌 수 없습니다: " + chanceErr.Error()),
-		}, telegram.Keyboard{backRow(draft, "rungs")}), nil
+		}, telegram.Keyboard{weightRow(draft), changeOrderRow(draft), backRow(draft, "basis")}), nil
 	}
 
 	spec := draft.Spec(buyFee(draft.Side, chance))
 	plan, err := ladder.Build(spec)
 	if err != nil {
-		limit := ladder.MaxRungs(spec)
+		limit := ladder.MaxRungs(spec, draft.Rungs-1)
 		blocks := []telegram.Block{
 			header(draft),
 			telegram.Heading("이 설정으로는 주문할 수 없습니다"),
@@ -217,9 +240,9 @@ func (a *App) previewScreen(ctx context.Context, draft *store.Ladder) (screen, e
 		if limit >= 1 {
 			keyboard = append(keyboard, telegram.Row(telegram.Action(
 				fmt.Sprintf("%d분할로 바꾸기", limit),
-				fmt.Sprintf("l:%s:n:%d", compact(draft.ID), limit))))
+				fmt.Sprintf("l:%s:fit:%d", compact(draft.ID), limit))))
 		}
-		keyboard = append(keyboard, backRow(draft, "rungs"))
+		keyboard = append(keyboard, weightRow(draft), changeOrderRow(draft), backRow(draft, "basis"))
 		return view(blocks, keyboard), nil
 	}
 
@@ -240,6 +263,7 @@ func (a *App) previewScreen(ctx context.Context, draft *store.Ladder) (screen, e
 	if plan.Merged() > 0 {
 		headline += fmt.Sprintf(" → %d개 주문 (호가 중복 %d건 병합)", len(plan.Rungs), plan.Merged())
 	}
+	headline += " · " + draft.Weight.Label()
 	moved := plan.AveragePrice().Sub(draft.BasePrice).DivRound(draft.BasePrice, 6)
 	summary := fmt.Sprintf("%s\n총 수량 %s · 총액 %s\n평균가 %s (기준가 대비 %s)",
 		headline,
@@ -263,7 +287,7 @@ func (a *App) previewScreen(ctx context.Context, draft *store.Ladder) (screen, e
 	} else {
 		blocks = append(blocks, table)
 	}
-	blocks = append(blocks, telegram.Footer(rungOrderNote(draft.Side)))
+	blocks = append(blocks, telegram.Footer(rungOrderNote(draft.Side, draft.Weight)))
 
 	keyboard := telegram.Keyboard{}
 	if len(warnings) > 0 {
@@ -271,25 +295,25 @@ func (a *App) previewScreen(ctx context.Context, draft *store.Ladder) (screen, e
 			telegram.Paragraph("· "+strings.Join(warnings, "\n· ")))
 	} else {
 		keyboard = append(keyboard, telegram.Row(
-			telegram.Action("이대로 주문 전송", "go:"+compact(draft.ID))))
+			telegram.Action("이대로 주문 전송", fmt.Sprintf("go:%s:%s", compact(draft.ID), draft.Weight.OrDefault()))))
 	}
-	keyboard = append(keyboard, telegram.Row(
-		telegram.Action("분할 수 변경", fmt.Sprintf("l:%s:back:rungs", compact(draft.ID))),
-		telegram.Action("총량 변경", fmt.Sprintf("l:%s:back:total", compact(draft.ID)))))
-	keyboard = append(keyboard, backRow(draft, "basis"))
+	keyboard = append(keyboard, weightRow(draft), changeOrderRow(draft), backRow(draft, "basis"))
 	return view(blocks, keyboard), nil
 }
 
 // rungOrderNote spells out what the step numbers mean. The table is sorted by
 // distance from the reference price, not by price, so on a buy the first row
 // is the dearest and reads as backwards until that is said out loud.
-func rungOrderNote(side market.Side) string {
+func rungOrderNote(side market.Side, weight ladder.Weight) string {
 	if side == market.Buy {
 		return "1단계가 기준가에 가장 가까운 최고가이며 주문도 1단계부터 보냅니다. " +
 			"나누어 떨어지지 않은 금액은 싼 단계부터 채웁니다."
 	}
-	return "1단계가 기준가에 가장 가까운 최저가이며 주문도 1단계부터 보냅니다. " +
-		"나누어 떨어지지 않은 수량은 비싼 단계부터 채웁니다."
+	note := "1단계가 기준가에 가장 가까운 최저가이며 주문도 1단계부터 보냅니다. "
+	if weight.OrDefault() == ladder.WeightUniform {
+		return note + "나누어 떨어지지 않은 수량은 비싼 단계부터 채웁니다."
+	}
+	return note + "남는 수량은 주문 단위로 내림할 때 줄어든 몫이 큰 단계부터 채웁니다."
 }
 
 // previewWarnings collects every reason not to send, so the operator sees all
@@ -365,9 +389,9 @@ func (a *App) sessionWarnings(ctx context.Context) []string {
 }
 
 // upbitWarnings has Upbit validate the ladder without creating an order, using
-// the terms already read for this screen. The nearest and furthest rung bracket
-// the price and size range, so checking those two catches a limit the whole
-// ladder would trip on.
+// the terms already read for this screen. Always check the price endpoints.
+// With a weighted split an interior order can have the smallest or largest
+// amount, so also check those orders if they are not endpoints.
 func (a *App) upbitWarnings(
 	ctx context.Context, draft *store.Ladder, plan ladder.Plan,
 	chance *upbit.Chance, chanceErr error,
@@ -384,7 +408,10 @@ func (a *App) upbitWarnings(
 	if len(plan.Rungs) > 1 {
 		checks = append(checks, plan.Rungs[len(plan.Rungs)-1])
 	}
-	for _, rung := range checks[:min(previewChecks, len(checks))] {
+	if plan.Spec.Weight.OrDefault() != ladder.WeightUniform && len(plan.Rungs) > 2 {
+		checks = appendAmountExtremes(checks, plan.Rungs)
+	}
+	for _, rung := range checks {
 		err := a.Accounts.Cotrader.TestOrder(ctx, broker.OrderRequest{
 			ID: ids.New(), Venue: draft.Venue, Symbol: draft.Symbol, Side: draft.Side,
 			Quantity: rung.Quantity, Price: rung.Price,
@@ -395,4 +422,26 @@ func (a *App) upbitWarnings(
 		}
 	}
 	return warnings
+}
+
+func appendAmountExtremes(checks, rungs []ladder.Rung) []ladder.Rung {
+	smallest, largest := rungs[0], rungs[len(rungs)-1]
+	if smallest.Amount().GreaterThan(largest.Amount()) {
+		smallest, largest = largest, smallest
+	}
+	for _, rung := range rungs[1 : len(rungs)-1] {
+		amount := rung.Amount()
+		if amount.LessThan(smallest.Amount()) {
+			smallest = rung
+		}
+		if amount.GreaterThan(largest.Amount()) {
+			largest = rung
+		}
+	}
+	for _, rung := range []ladder.Rung{smallest, largest} {
+		if rung.Index > 0 && rung.Index < len(rungs)-1 {
+			checks = append(checks, rung)
+		}
+	}
+	return checks
 }

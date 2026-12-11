@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/magicsih/cotrader/internal/ladder"
 	"github.com/magicsih/cotrader/internal/market"
 	"github.com/magicsih/cotrader/internal/telegram"
 )
@@ -120,10 +121,17 @@ func (a *App) onButton(ctx context.Context, query *telegram.CallbackQuery) error
 		}
 		return a.keypad(ctx, messageID, parts[1], parts[2])
 	case "go":
-		if len(parts) != 2 {
+		if len(parts) != 2 && len(parts) != 3 {
 			return nil
 		}
-		return a.submitDraft(ctx, messageID, parts[1], query.Message)
+		var weight ladder.Weight
+		if len(parts) == 3 {
+			weight = ladder.Weight(parts[2])
+			if weight == "" || !weight.Valid() {
+				return nil
+			}
+		}
+		return a.submitDraft(ctx, messageID, parts[1], weight, query.Message)
 	case "x":
 		if len(parts) != 2 {
 			return nil

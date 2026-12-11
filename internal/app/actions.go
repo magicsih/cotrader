@@ -18,7 +18,7 @@ import (
 // A button drawn before this process started is refused. The screen it sits on
 // was priced against balances and settings that may since have changed, and an
 // order is not something to place from a stale picture.
-func (a *App) submitDraft(ctx context.Context, messageID int64, short string, message *telegram.Message) error {
+func (a *App) submitDraft(ctx context.Context, messageID int64, short string, weight ladder.Weight, message *telegram.Message) error {
 	draft, err := a.draft(ctx, short)
 	if err != nil {
 		return a.show(ctx, messageID, a.errorScreen(err))
@@ -38,11 +38,25 @@ func (a *App) submitDraft(ctx context.Context, messageID int64, short string, me
 	}
 
 	if draft.State == ladder.StateFailed {
-		// Resuming a stopped batch: its rungs already exist.
+		// Only the resume button can act on a batch with saved rungs.
+		if weight != "" {
+			return a.sendPaged(ctx, messageID, 0, a.ordersScreen)
+		}
 		return a.runSubmit(ctx, messageID, draft)
 	}
 	if draft.State != ladder.StateDraft {
 		return a.show(ctx, messageID, a.errorScreen(fmt.Errorf("이미 전송한 주문입니다")))
+	}
+
+	// The operator must see the selected weight before placing the orders.
+	if weight != draft.Weight.OrDefault() || draft.Step() != "preview" || draft.EntryField != "" {
+		return a.sendScreen(ctx, messageID, func(ctx context.Context) (screen, error) {
+			s, err := a.draftScreen(ctx, draft)
+			if err == nil {
+				s.blocks = append([]telegram.Block{telegram.Paragraph("현재 주문 설정을 확인한 뒤 전송하세요.")}, s.blocks...)
+			}
+			return s, err
+		})
 	}
 
 	// The commission is read again rather than carried over from the preview:

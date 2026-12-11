@@ -272,6 +272,83 @@ func TestTickCollisionsMerge(t *testing.T) {
 	}
 }
 
+func TestWeightDistributesBuyBudgetAndSellQuantity(t *testing.T) {
+	for _, mode := range []struct {
+		weight Weight
+		parts  []int64
+	}{
+		{WeightUniform, []int64{3, 3, 3, 3, 3}},
+		{WeightIncreasing, []int64{1, 2, 3, 4, 5}},
+		{WeightDecreasing, []int64{5, 4, 3, 2, 1}},
+	} {
+		t.Run(string(mode.weight), func(t *testing.T) {
+			buy := buySpec(t)
+			buy.Weight, buy.Total, buy.Fee = mode.weight, dec(t, "150075"), dec(t, "0.0005")
+			buyPlan := mustBuild(t, buy)
+			if buyPlan.Commitment().GreaterThan(buy.Total) {
+				t.Fatalf("수수료 포함 약정액 %s > %s", buyPlan.Commitment(), buy.Total)
+			}
+
+			sell := sellSpec(t)
+			sell.Venue, sell.Symbol = market.Toss, "QQQ"
+			sell.Rungs, sell.Total, sell.Weight = 5, decimal.NewFromInt(15), mode.weight
+			sellPlan := mustBuild(t, sell)
+			for i, part := range mode.parts {
+				wantCash := decimal.NewFromInt(part * 10000)
+				if got := buyPlan.Rungs[i].Amount(); got.Sub(wantCash).Abs().GreaterThan(dec(t, "0.01")) {
+					t.Errorf("매수 %d단계 금액 %s, want ~%s", i+1, got, wantCash)
+				}
+				if got := sellPlan.Rungs[i].Quantity; !got.Equal(decimal.NewFromInt(part)) {
+					t.Errorf("매도 %d단계 수량 %s, want %d", i+1, got, part)
+				}
+			}
+		})
+	}
+}
+
+func TestWeightUsesMergedPriceCount(t *testing.T) {
+	spec := Spec{
+		Venue: market.Toss, Symbol: "QQQ", Side: market.Sell, Weight: WeightIncreasing,
+		Base: dec(t, "100"), StartPct: dec(t, "0.0001"), EndPct: dec(t, "0.0002"),
+		Rungs: 5, Total: dec(t, "3"),
+	}
+	plan := mustBuild(t, spec)
+	if len(plan.Rungs) != 2 {
+		t.Fatalf("호가 병합 결과 %d단계, want 2", len(plan.Rungs))
+	}
+	if !plan.Rungs[0].Quantity.Equal(dec(t, "1")) || !plan.Rungs[1].Quantity.Equal(dec(t, "2")) {
+		t.Fatalf("호가 병합 후 비중이 1:2가 아닙니다: %+v", plan.Rungs)
+	}
+}
+
+func TestCashRemainderAcrossWidelySeparatedPrices(t *testing.T) {
+	rungs := []Rung{{Price: dec(t, "1000000")}, {Price: dec(t, "0.01")}}
+	spreadCash(rungs, dec(t, "500000"), market.Toss)
+	if !rungs[0].Quantity.IsZero() || !rungs[1].Quantity.Equal(dec(t, "50000000")) {
+		t.Errorf("남은 매수 금액이 싼 단계에 배정되지 않았습니다: %+v", rungs)
+	}
+}
+
+func TestWeightedSellDistributesWholeSharesByLargestRemainder(t *testing.T) {
+	spec := sellSpec(t)
+	spec.Venue, spec.Symbol = market.Toss, "QQQ"
+	spec.Weight, spec.Rungs, spec.Total = WeightDecreasing, 5, dec(t, "7")
+	plan := mustBuild(t, spec)
+	for i, want := range []int64{2, 2, 1, 1, 1} {
+		if got := plan.Rungs[i].Quantity; !got.Equal(decimal.NewFromInt(want)) {
+			t.Errorf("%d단계 수량 %s, want %d", i+1, got, want)
+		}
+	}
+
+	spec.Total = dec(t, "6")
+	if _, err := Build(spec); err == nil {
+		t.Fatal("최소 주문 수량을 채우지 못한 5분할이 통과했습니다")
+	}
+	if got := MaxRungs(spec, spec.Rungs-1); got != 4 {
+		t.Errorf("최대 분할 제안 %d, want 4", got)
+	}
+}
+
 // MaxRungs is what the keyboard offers, so Build must accept that count and
 // reject the one above it.
 func TestMaxRungsIsTheHighestBuildableCount(t *testing.T) {
@@ -286,7 +363,7 @@ func TestMaxRungsIsTheHighestBuildableCount(t *testing.T) {
 			StartPct: dec(t, "0.01"), EndPct: dec(t, "0.10"), Total: dec(t, "7")},
 	}
 	for name, spec := range specs {
-		limit := MaxRungs(spec)
+		limit := MaxRungs(spec, maxRungs)
 		if limit < 1 {
 			t.Fatalf("%s: MaxRungs = %d", name, limit)
 		}
@@ -304,6 +381,7 @@ func TestMaxRungsIsTheHighestBuildableCount(t *testing.T) {
 func TestValidateRejectsBadSpecs(t *testing.T) {
 	base := sellSpec(t)
 	cases := map[string]func(*Spec){
+		"알 수 없는 비중":   func(s *Spec) { s.Weight = "other" },
 		"알 수 없는 시장":   func(s *Spec) { s.Venue = "binance" },
 		"시장과 다른 종목":   func(s *Spec) { s.Symbol = "USDT-SOL" },
 		"알 수 없는 방향":   func(s *Spec) { s.Side = "HOLD" },
