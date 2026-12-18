@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,8 +13,8 @@ import (
 	"github.com/magicsih/cotrader/internal/market"
 	"github.com/magicsih/cotrader/internal/store"
 	"github.com/magicsih/cotrader/internal/telegram"
+	"github.com/magicsih/cotrader/internal/toss"
 	"github.com/magicsih/cotrader/internal/upbit"
-	"github.com/shopspring/decimal"
 )
 
 // draftScreen asks whichever question comes next, or shows the preview.
@@ -33,7 +34,7 @@ func (a *App) draftScreen(ctx context.Context, draft *store.Ladder) (screen, err
 	case "end":
 		return a.offsetScreen(draft, "end"), nil
 	case "rungs":
-		return a.rungsScreen(draft), nil
+		return a.rungsScreen(ctx, draft)
 	case "total":
 		return a.totalScreen(ctx, draft)
 	default:
@@ -118,21 +119,52 @@ func (a *App) offsetScreen(draft *store.Ladder, which string) screen {
 	return view(blocks, keyboard)
 }
 
-func (a *App) rungsScreen(draft *store.Ladder) screen {
-	blocks := []telegram.Block{
-		header(draft),
-		telegram.Paragraph("주문 비중과 분할 수를 고르세요."),
-		telegram.Footer("증가비중은 기준가에서 멀수록 더 많이 배정합니다. 감소비중은 기준가에 가까울수록 더 많이 배정합니다."),
+// rungsScreen offers only the split counts the chosen total can carry with
+// the chosen weight, worked out with the same calculation the preview and the
+// submission use. The largest is named so the operator can see how fine the
+// budget can be divided.
+func (a *App) rungsScreen(ctx context.Context, draft *store.Ladder) (screen, error) {
+	note := telegram.Footer("증가비중은 기준가에서 멀수록 더 많이 배정합니다. 감소비중은 기준가에 가까울수록 더 많이 배정합니다.")
+	keyboard := telegram.Keyboard{weightRow(draft)}
+	fee, err := a.charge(ctx, draft)
+	if err != nil {
+		keyboard = append(keyboard, backRow(draft, "total"))
+		return view([]telegram.Block{
+			header(draft),
+			telegram.Heading("이 설정으로는 주문할 수 없습니다"),
+			telegram.Paragraph("수수료율을 확인하지 못해 매수 금액을 나눌 수 없습니다: " + err.Error()),
+		}, keyboard), nil
 	}
+
+	counts := ladder.Workable(draft.Spec(fee))
+	if len(counts) == 0 {
+		keyboard = append(keyboard, backRow(draft, "total"))
+		return view([]telegram.Block{
+			header(draft),
+			telegram.Paragraph("이 총량과 비중으로는 한 단계도 최소 주문 조건을 채우지 못합니다. 총량을 늘리거나 비중을 바꾸세요."),
+			note,
+		}, keyboard), nil
+	}
+
+	largest := counts[len(counts)-1]
 	var buttons []telegram.Button
 	for _, count := range rungChoices {
-		buttons = append(buttons, telegram.Action(fmt.Sprintf("%d분할", count),
-			fmt.Sprintf("l:%s:n:%d", compact(draft.ID), count)))
+		if count < largest && slices.Contains(counts, count) {
+			buttons = append(buttons, telegram.Action(fmt.Sprintf("%d분할", count),
+				fmt.Sprintf("l:%s:n:%d", compact(draft.ID), count)))
+		}
 	}
-	keyboard := telegram.Keyboard{weightRow(draft)}
+	buttons = append(buttons, telegram.Action(fmt.Sprintf("최대 %d분할", largest),
+		fmt.Sprintf("l:%s:n:%d", compact(draft.ID), largest)))
+
+	blocks := []telegram.Block{
+		header(draft),
+		telegram.Paragraph(fmt.Sprintf("주문 비중과 분할 수를 고르세요. 이 총량과 비중으로는 최대 %d분할까지 나눌 수 있습니다.", largest)),
+		note,
+	}
 	keyboard = append(keyboard, telegram.Grid(3, buttons...)...)
-	keyboard = append(keyboard, backRow(draft, "end"))
-	return view(blocks, keyboard)
+	keyboard = append(keyboard, backRow(draft, "total"))
+	return view(blocks, keyboard), nil
 }
 
 func weightRow(draft *store.Ladder) []telegram.Button {
@@ -178,7 +210,7 @@ func (a *App) totalScreen(ctx context.Context, draft *store.Ladder) (screen, err
 
 	blocks := []telegram.Block{header(draft), telegram.Paragraph(question)}
 	keyboard := telegram.Grid(2, buttons...)
-	keyboard = append(keyboard, backRow(draft, "rungs"))
+	keyboard = append(keyboard, backRow(draft, "end"))
 	return view(blocks, keyboard), nil
 }
 
@@ -217,17 +249,18 @@ func (a *App) keypadScreen(draft *store.Ladder) screen {
 // is the last point at which a wrong figure is cheap to fix.
 func (a *App) previewScreen(ctx context.Context, draft *store.Ladder) (screen, error) {
 	chance, chanceErr := a.terms(ctx, draft)
-	if chanceErr != nil && draft.Side == market.Buy {
+	fee, feeErr := a.buyCharge(ctx, draft, chance, chanceErr)
+	if feeErr != nil {
 		// A buy cannot be divided without knowing the commission the venue will
 		// hold on top, and assuming a rate is exactly what costs the last rung.
 		return view([]telegram.Block{
 			header(draft),
 			telegram.Heading("이 설정으로는 주문할 수 없습니다"),
-			telegram.Paragraph("수수료율을 확인하지 못해 매수 금액을 나눌 수 없습니다: " + chanceErr.Error()),
+			telegram.Paragraph("수수료율을 확인하지 못해 매수 금액을 나눌 수 없습니다: " + feeErr.Error()),
 		}, telegram.Keyboard{weightRow(draft), changeOrderRow(draft), backRow(draft, "basis")}), nil
 	}
 
-	spec := draft.Spec(buyFee(draft.Side, chance))
+	spec := draft.Spec(fee)
 	plan, err := ladder.Build(spec)
 	if err != nil {
 		limit := ladder.MaxRungs(spec, draft.Rungs-1)
@@ -273,9 +306,10 @@ func (a *App) previewScreen(ctx context.Context, draft *store.Ladder) (screen, e
 		telegram.Percent(moved.Round(6)))
 	// The venue holds the commission on top of a buy, so what leaves the
 	// balance is more than the order amounts. Say so rather than let the
-	// operator compare the wrong figure against their cash.
+	// operator compare the wrong figure against their cash. The figure counts
+	// every cent kept per order, so it is the most that can be held.
 	if reserve := plan.Commitment().Sub(plan.TotalAmount()); reserve.Sign() > 0 {
-		summary += fmt.Sprintf("\n수수료 %s 별도 · 잠기는 금액 %s",
+		summary += fmt.Sprintf("\n수수료 최대 %s 별도 · 잠기는 금액 최대 %s",
 			telegram.Money(reserve.Round(2), unit),
 			telegram.Money(plan.Commitment().Round(2), unit))
 	}
@@ -359,16 +393,41 @@ func (a *App) terms(ctx context.Context, draft *store.Ladder) (*upbit.Chance, er
 	return a.Accounts.Cotrader.Chance(ctx, draft.Symbol)
 }
 
-// buyFee is the commission to reserve on top of a purchase. Upbit holds it the
-// moment the order is placed rather than when it fills, so a ladder that turns
-// the whole balance into order amounts leaves nothing to hold it with and has
-// its last rung refused. Toss reports no rate here and reserves nothing, which
-// is the behaviour it has always had.
-func buyFee(side market.Side, chance *upbit.Chance) decimal.Decimal {
-	if side != market.Buy || chance == nil {
-		return decimal.Zero
+// charge reads what the venue will hold on top of a purchase, for the screens
+// that need nothing else from the venue. A sell asks nothing.
+func (a *App) charge(ctx context.Context, draft *store.Ladder) (ladder.Charge, error) {
+	if draft.Side != market.Buy {
+		return ladder.Charge{}, nil
 	}
-	return chance.Fee(market.Buy)
+	chance, err := a.terms(ctx, draft)
+	return a.buyCharge(ctx, draft, chance, err)
+}
+
+// buyCharge is the commission to reserve on top of a purchase. Both venues
+// hold it the moment the order is placed rather than when it fills, so a
+// ladder that turns the whole balance into order amounts leaves nothing to
+// hold it with and has its last rung refused. The rate is read fresh each time
+// a buy is priced; one that cannot be read stops the buy.
+func (a *App) buyCharge(
+	ctx context.Context, draft *store.Ladder, chance *upbit.Chance, chanceErr error,
+) (ladder.Charge, error) {
+	if draft.Side != market.Buy {
+		return ladder.Charge{}, nil
+	}
+	if draft.Venue == market.Toss {
+		if a.Accounts.Toss == nil {
+			return ladder.Charge{}, fmt.Errorf("토스증권이 연결되어 있지 않습니다")
+		}
+		rate, err := a.Accounts.Toss.CommissionRate(ctx)
+		if err != nil {
+			return ladder.Charge{}, err
+		}
+		return ladder.Charge{Rate: rate, PerOrder: toss.CommissionUnit}, nil
+	}
+	if chanceErr != nil {
+		return ladder.Charge{}, chanceErr
+	}
+	return ladder.Charge{Rate: chance.Fee(market.Buy)}, nil
 }
 
 // sessionWarnings reports a closed US market, where a day order is refused.

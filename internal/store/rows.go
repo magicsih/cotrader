@@ -40,7 +40,7 @@ type Ladder struct {
 // Spec rebuilds the calculation input from the stored fields. The commission
 // is not one of them: it is an exchange fact that is read fresh every time the
 // ladder is priced, so the caller has to supply it and cannot forget to.
-func (l *Ladder) Spec(fee decimal.Decimal) ladder.Spec {
+func (l *Ladder) Spec(fee ladder.Charge) ladder.Spec {
 	return ladder.Spec{
 		Venue:    l.Venue,
 		Symbol:   l.Symbol,
@@ -189,10 +189,10 @@ func (l *Ladder) Step() string {
 		return "start"
 	case l.EndPct.IsNegative():
 		return "end"
-	case l.Rungs <= 0:
-		return "rungs"
 	case l.Total.Sign() <= 0:
 		return "total"
+	case l.Rungs <= 0:
+		return "rungs"
 	default:
 		return "preview"
 	}
@@ -213,8 +213,10 @@ func (l *Ladder) Clear(step string) {
 		{"base", func() { l.BasePrice = decimal.Zero }},
 		{"start", func() { l.StartPct = Unset }},
 		{"end", func() { l.EndPct = Unset }},
-		{"rungs", func() { l.Rungs = 0 }},
+		// The total comes before the split because which splits are possible
+		// depends on how much there is to divide.
 		{"total", func() { l.Total = decimal.Zero }},
+		{"rungs", func() { l.Rungs = 0 }},
 	}
 	from := -1
 	for i, question := range questions {
