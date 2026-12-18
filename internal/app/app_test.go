@@ -103,8 +103,8 @@ func draftAt(t *testing.T, db *store.DB, step string) *store.Ladder {
 		{"basis", func() { draft.Basis, draft.BasePrice = ladder.BasisQuote, dec(t, "200000") }},
 		{"start", func() { draft.StartPct = dec(t, "0.025") }},
 		{"end", func() { draft.EndPct = dec(t, "0.1") }},
-		{"rungs", func() { draft.Rungs = 10 }},
 		{"total", func() { draft.Total = dec(t, "20") }},
+		{"rungs", func() { draft.Rungs = 10 }},
 	}
 	for _, entry := range fill {
 		if entry.step == step {
@@ -142,7 +142,7 @@ func TestEveryButtonFitsTheCallbackLimit(t *testing.T) {
 		"도움말":   a.helpScreen(),
 		"전체 취소": a.cancelAllScreen(),
 	}
-	for _, step := range []string{"symbol", "basis", "start", "end", "rungs", "total", "preview"} {
+	for _, step := range []string{"symbol", "basis", "start", "end", "total", "rungs", "preview"} {
 		draft := draftAt(t, db, step)
 		s, err := a.draftScreen(ctx, draft)
 		if err != nil {

@@ -35,22 +35,37 @@ type Spec struct {
 	Weight Weight
 	// Total is the quantity to sell, or the cash to spend when buying.
 	Total decimal.Decimal
-	// Fee is the commission the venue adds on top of a purchase, so 0.0005
-	// means 0.05%. It has to be taken out of the budget before the cash is
-	// divided because the venue holds it the moment the order is placed, not
-	// when it fills. A sell leaves it at zero: there the commission comes out
-	// of the proceeds and the holding is locked exactly as it stands.
-	Fee decimal.Decimal
+	// Fee is what the venue holds on top of a purchase. It has to be taken out
+	// of the budget before the cash is divided because the venue holds it the
+	// moment the order is placed, not when it fills. A sell leaves it empty:
+	// there the commission comes out of the proceeds and the holding is locked
+	// exactly as it stands.
+	Fee Charge
+}
+
+// Charge is the commission a venue holds on top of each purchase.
+type Charge struct {
+	// Rate is a fraction of the order amount, so 0.0005 means 0.05%.
+	Rate decimal.Decimal
+	// PerOrder is set aside once for every order besides the rate. A venue
+	// that works the commission out per order in whole cents may hold up to a
+	// cent more than the rate on each one, and a ladder of many orders has to
+	// leave room for all of those cents.
+	PerOrder decimal.Decimal
 }
 
 // budget is the cash a buy ladder may turn into order amounts. The
 // venue also holds the commission on each purchase. The division truncates so
 // the combined orders and commission can never round up past Total.
 func (s Spec) budget() decimal.Decimal {
-	if s.Side != market.Buy || s.Fee.Sign() <= 0 {
+	if s.Side != market.Buy {
 		return s.Total
 	}
-	budget, _ := s.Total.QuoRem(decimal.NewFromInt(1).Add(s.Fee), divPlaces)
+	cash := s.Total.Sub(s.Fee.PerOrder.Mul(decimal.NewFromInt(int64(s.Rungs))))
+	if cash.Sign() <= 0 {
+		return decimal.Zero
+	}
+	budget, _ := cash.QuoRem(decimal.NewFromInt(1).Add(s.Fee.Rate), divPlaces)
 	return budget
 }
 
@@ -100,12 +115,14 @@ func (p Plan) TotalAmount() decimal.Decimal {
 // Commitment is what the venue takes out of the account once every rung is
 // sent: the quantity on a sell, and the cash plus the commission held on top
 // on a buy. This, rather than the order amount, is the figure that has to fit
-// in the balance.
+// in the balance. The amount set aside per order is counted in full, so this
+// is the most the venue can hold.
 func (p Plan) Commitment() decimal.Decimal {
 	if p.Spec.Side == market.Sell {
 		return p.TotalQuantity()
 	}
-	return p.TotalAmount().Mul(decimal.NewFromInt(1).Add(p.Spec.Fee))
+	reserve := p.Spec.Fee.PerOrder.Mul(decimal.NewFromInt(int64(len(p.Rungs))))
+	return p.TotalAmount().Mul(decimal.NewFromInt(1).Add(p.Spec.Fee.Rate)).Add(reserve)
 }
 
 // AveragePrice is the quantity-weighted price of a complete fill.
@@ -158,25 +175,36 @@ func (s Spec) Validate() error {
 	if !s.Weight.Valid() {
 		return fmt.Errorf("알 수 없는 주문 비중입니다: %q", s.Weight)
 	}
-	if s.Fee.Sign() < 0 {
-		return fmt.Errorf("수수료율은 음수일 수 없습니다")
+	if s.Fee.Rate.Sign() < 0 || s.Fee.PerOrder.Sign() < 0 {
+		return fmt.Errorf("수수료는 음수일 수 없습니다")
 	}
 	return nil
 }
 
-// MaxRungs finds the highest requested count up to limit that Build accepts.
-// Rounding and tick collisions can make adjacent counts behave differently.
-func MaxRungs(spec Spec, limit int) int {
-	spec.Rungs = min(limit, maxRungs)
-	if spec.Validate() != nil {
-		return 0
-	}
-	for ; spec.Rungs > 0; spec.Rungs-- {
+// Workable lists, in ascending order, every requested count Build accepts for
+// the spec, whatever count the spec itself asks for. Rounding and tick
+// collisions can make adjacent counts behave differently, so each count is
+// actually built rather than inferred from its neighbours.
+func Workable(spec Spec) []int {
+	var counts []int
+	for count := 1; count <= maxRungs; count++ {
+		spec.Rungs = count
 		if _, err := Build(spec); err == nil {
-			return spec.Rungs
+			counts = append(counts, count)
 		}
 	}
-	return 0
+	return counts
+}
+
+// MaxRungs finds the highest requested count up to limit that Build accepts.
+func MaxRungs(spec Spec, limit int) int {
+	best := 0
+	for _, count := range Workable(spec) {
+		if count <= limit {
+			best = count
+		}
+	}
+	return best
 }
 
 // Build prices and sizes the ladder. Rungs are ordered from the price nearest

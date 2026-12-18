@@ -24,7 +24,9 @@ import (
 var (
 	startOffsets = []int{50, 100, 200, 300, 500, 1000}
 	endOffsets   = []int{100, 200, 300, 500, 1000, 2000}
-	rungChoices  = []int{3, 5, 10, 15, 20}
+	// rungChoices are offered on the split keyboard when the total can carry
+	// them. The largest workable count is always offered as well.
+	rungChoices = []int{3, 5, 10, 15, 20, 30, 40, 50}
 )
 
 func basisPoints(value int) decimal.Decimal {

@@ -194,7 +194,7 @@ func TestBuyReservesTheCommissionItWillBeCharged(t *testing.T) {
 	spec := Spec{
 		Venue: market.UpbitUSDT, Symbol: "USDT-BTC", Side: market.Buy,
 		Base: dec(t, "75450"), StartPct: dec(t, "0.0005"), EndPct: dec(t, "0.0155"),
-		Rungs: 20, Total: dec(t, "764.3555141"), Fee: dec(t, "0.0005"),
+		Rungs: 20, Total: dec(t, "764.3555141"), Fee: Charge{Rate: dec(t, "0.0005")},
 	}
 	plan := mustBuild(t, spec)
 
@@ -206,7 +206,7 @@ func TestBuyReservesTheCommissionItWillBeCharged(t *testing.T) {
 		t.Errorf("주문금액 %s가 예산 %s에 비해 지나치게 적습니다", plan.TotalAmount(), spec.Total)
 	}
 	// Without the reserve the same budget overshoots, which was the defect.
-	spec.Fee = decimal.Zero
+	spec.Fee = Charge{}
 	bare := mustBuild(t, spec)
 	if !bare.TotalAmount().Mul(dec(t, "1.0005")).GreaterThan(spec.Total) {
 		t.Error("수수료를 빼지 않으면 예산을 넘어야 하는데 넘지 않습니다")
@@ -217,7 +217,7 @@ func TestBuyReservesTheCommissionItWillBeCharged(t *testing.T) {
 // proceeds, so a rate must not shrink the quantity being offered.
 func TestSellIgnoresTheCommission(t *testing.T) {
 	spec := sellSpec(t)
-	spec.Fee = dec(t, "0.0005")
+	spec.Fee = Charge{Rate: dec(t, "0.0005"), PerOrder: dec(t, "100")}
 	plan := mustBuild(t, spec)
 
 	if !plan.TotalQuantity().Equal(spec.Total) {
@@ -283,7 +283,7 @@ func TestWeightDistributesBuyBudgetAndSellQuantity(t *testing.T) {
 	} {
 		t.Run(string(mode.weight), func(t *testing.T) {
 			buy := buySpec(t)
-			buy.Weight, buy.Total, buy.Fee = mode.weight, dec(t, "150075"), dec(t, "0.0005")
+			buy.Weight, buy.Total, buy.Fee = mode.weight, dec(t, "150075"), Charge{Rate: dec(t, "0.0005")}
 			buyPlan := mustBuild(t, buy)
 			if buyPlan.Commitment().GreaterThan(buy.Total) {
 				t.Fatalf("수수료 포함 약정액 %s > %s", buyPlan.Commitment(), buy.Total)
@@ -392,7 +392,8 @@ func TestValidateRejectsBadSpecs(t *testing.T) {
 		"분할 0":        func(s *Spec) { s.Rungs = 0 },
 		"분할 상한 초과":    func(s *Spec) { s.Rungs = maxRungs + 1 },
 		"총량 0":        func(s *Spec) { s.Total = decimal.Zero },
-		"음수 수수료율":     func(s *Spec) { s.Fee = dec(t, "-0.0005") },
+		"음수 수수료율":     func(s *Spec) { s.Fee.Rate = dec(t, "-0.0005") },
+		"음수 주문당 여유":   func(s *Spec) { s.Fee.PerOrder = dec(t, "-0.01") },
 	}
 	for name, mutate := range cases {
 		spec := base
@@ -429,7 +430,7 @@ func TestPreviewTables(t *testing.T) {
 	// The buy carries a commission because a real one always does, and the
 	// reserve it forces is part of what wants reviewing by eye.
 	feeBuy := buySpec(t)
-	feeBuy.Fee = dec(t, "0.0005")
+	feeBuy.Fee = Charge{Rate: dec(t, "0.0005")}
 	for _, spec := range []Spec{sellSpec(t), feeBuy} {
 		plan := mustBuild(t, spec)
 		var b strings.Builder
@@ -446,11 +447,135 @@ func TestPreviewTables(t *testing.T) {
 		}
 		fmt.Fprintf(&b, "\n총 수량 %s · 총액 %s · 평균가 %s\n",
 			plan.TotalQuantity(), plan.TotalAmount().Round(0), plan.AveragePrice().Round(2))
-		if spec.Fee.Sign() > 0 {
+		if spec.Fee.Rate.Sign() > 0 {
 			fmt.Fprintf(&b, "수수료 %s · 잠기는 금액 %s · 예산 %s\n",
 				plan.Commitment().Sub(plan.TotalAmount()).Round(0),
 				plan.Commitment().Round(0), spec.Total)
 		}
 		t.Log(b.String())
+	}
+}
+
+// tossCommission is what Toss charges on one US order: the rate on the
+// amount, truncated to the cent. Fills read back from Toss show exactly this.
+func tossCommission(t *testing.T, amount decimal.Decimal) decimal.Decimal {
+	t.Helper()
+	return amount.Mul(dec(t, "0.001")).Truncate(2)
+}
+
+// tossBuySpec is a synthetic Toss buy whose budget leaves less spare cash
+// than the commission on it, with a 0.1% rate and a cent kept per order.
+func tossBuySpec(t *testing.T) Spec {
+	t.Helper()
+	return Spec{
+		Venue: market.Toss, Symbol: "AAPL", Side: market.Buy,
+		Base: dec(t, "50"), StartPct: dec(t, "0.01"), EndPct: dec(t, "0.20"),
+		Rungs: 20, Weight: WeightIncreasing, Total: dec(t, "10407"),
+		Fee: Charge{Rate: dec(t, "0.001"), PerOrder: dec(t, "0.01")},
+	}
+}
+
+// A Toss buy that turns the whole budget into order amounts has its last rung
+// refused for insufficient buying power: Toss holds the commission on top of
+// each purchase. This synthetic ladder overshoots by about nine dollars that
+// way. With the commission and a cent per order set aside, every rung fits
+// even if Toss rounds each order's held commission up to the cent.
+func TestTossBuyReservesTheCommissionAndACentPerOrder(t *testing.T) {
+	spec := tossBuySpec(t)
+	spec.Fee = Charge{}
+
+	bare := mustBuild(t, spec)
+	if !bare.TotalAmount().Mul(dec(t, "1.001")).GreaterThan(spec.Total) {
+		t.Fatal("수수료를 빼지 않은 계산이 예산을 넘지 않아 실패를 재현하지 못합니다")
+	}
+
+	spec.Fee = Charge{Rate: dec(t, "0.001"), PerOrder: dec(t, "0.01")}
+	plan := mustBuild(t, spec)
+	if len(plan.Rungs) != 20 {
+		t.Fatalf("단계 %d개, want 20", len(plan.Rungs))
+	}
+	if plan.Commitment().GreaterThan(spec.Total) {
+		t.Errorf("잠기는 금액 %s가 예산 %s를 넘습니다", plan.Commitment(), spec.Total)
+	}
+	charged, roundedUp := decimal.Zero, decimal.Zero
+	for _, rung := range plan.Rungs {
+		charged = charged.Add(rung.Amount()).Add(tossCommission(t, rung.Amount()))
+		roundedUp = roundedUp.Add(rung.Amount()).Add(rung.Amount().Mul(dec(t, "0.001")).RoundCeil(2))
+	}
+	if roundedUp.GreaterThan(spec.Total) {
+		t.Errorf("주문마다 수수료를 센트로 올려 잡으면 %s로 예산 %s를 넘습니다", roundedUp, spec.Total)
+	}
+	if !plan.Commitment().GreaterThanOrEqual(roundedUp) || !roundedUp.GreaterThanOrEqual(charged) {
+		t.Errorf("잠기는 금액 %s가 올림 %s, 실제 수수료 %s 순서가 아닙니다", plan.Commitment(), roundedUp, charged)
+	}
+	// Only the commission and the cents are held back; the rest is spent.
+	if idle := spec.Total.Sub(plan.Commitment()); idle.GreaterThan(plan.Rungs[len(plan.Rungs)-1].Price) {
+		t.Errorf("남는 예산 %s로 최저가 단계에서 한 주 더 살 수 있습니다", idle)
+	}
+}
+
+// The reserve per order counts every requested order, so a budget too small to
+// cover it leaves nothing to spend rather than a negative amount.
+func TestPerOrderReserveLargerThanTheBudgetBuildsNothing(t *testing.T) {
+	spec := buySpec(t)
+	spec.Fee = Charge{PerOrder: dec(t, "300000")}
+	if _, err := Build(spec); err == nil {
+		t.Fatal("예산보다 큰 주문당 여유로 사다리가 만들어졌습니다")
+	}
+}
+
+// Workable is the list the rung keyboard offers. Every count on it must build
+// and every count left off it must not, whatever the weight.
+func TestWorkableListsExactlyTheBuildableCounts(t *testing.T) {
+	uniform := tossBuySpec(t)
+	uniform.Weight = WeightUniform
+	specs := map[string]Spec{
+		"토스 증가비중 매수": tossBuySpec(t),
+		"토스 균일비중 매수": uniform,
+		"업비트 감소비중 매도": {Venue: market.Upbit, Symbol: "KRW-SOL", Side: market.Sell,
+			Base: dec(t, "200000"), StartPct: dec(t, "0.01"), EndPct: dec(t, "0.10"),
+			Weight: WeightDecreasing, Total: dec(t, "0.5")},
+		"좁은 구간 호가 병합": {Venue: market.Upbit, Symbol: "KRW-BTC", Side: market.Sell,
+			Base: dec(t, "150000000"), StartPct: dec(t, "0.0001"), EndPct: dec(t, "0.0002"),
+			Total: dec(t, "2")},
+	}
+	for name, spec := range specs {
+		counts := Workable(spec)
+		if len(counts) == 0 {
+			t.Fatalf("%s: 가능한 분할 수가 없습니다", name)
+		}
+		listed := map[int]bool{}
+		for i, count := range counts {
+			if i > 0 && count <= counts[i-1] {
+				t.Errorf("%s: 오름차순이 아닙니다: %v", name, counts)
+			}
+			listed[count] = true
+		}
+		for count := 1; count <= maxRungs; count++ {
+			spec.Rungs = count
+			_, err := Build(spec)
+			if listed[count] != (err == nil) {
+				t.Errorf("%s: %d분할 목록 포함 %v, 계산 오류 %v", name, count, listed[count], err)
+			}
+		}
+		if got, want := MaxRungs(spec, maxRungs), counts[len(counts)-1]; got != want {
+			t.Errorf("%s: MaxRungs %d, 목록 최댓값 %d", name, got, want)
+		}
+	}
+}
+
+// A weight that starves the nearest rung caps the count well below what the
+// same budget allows when split evenly.
+func TestIncreasingWeightCapsTheCountBelowUniform(t *testing.T) {
+	spec := tossBuySpec(t)
+	spec.Weight = WeightUniform
+	uniform := Workable(spec)
+	spec.Weight = WeightIncreasing
+	increasing := Workable(spec)
+	if uniform[len(uniform)-1] != maxRungs {
+		t.Errorf("균일비중 최대 %d, want %d", uniform[len(uniform)-1], maxRungs)
+	}
+	if top := increasing[len(increasing)-1]; top != 20 {
+		t.Errorf("증가비중 최대 %d, want 20", top)
 	}
 }

@@ -141,6 +141,13 @@ func (c *Client) Holdings(ctx context.Context) ([]Holding, error) {
 	return holdings, nil
 }
 
+// CommissionUnit is set aside for every US buy order besides the rate. Toss
+// works the commission out per order and in whole cents: fills read back from
+// it show the rate truncated to the cent. Whether the amount it holds when the
+// order is placed is rounded up instead is not documented, so a ladder keeps
+// a cent per order spare rather than risk its last rung.
+var CommissionUnit = decimal.New(1, -2)
+
 // CommissionRate is the account's US commission rate.
 func (c *Client) CommissionRate(ctx context.Context) (decimal.Decimal, error) {
 	result, err := c.request(ctx, call{method: http.MethodGet, path: "/api/v1/commissions", account: true})
