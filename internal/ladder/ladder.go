@@ -54,14 +54,17 @@ type Charge struct {
 	PerOrder decimal.Decimal
 }
 
-// budget is the cash a buy ladder may turn into order amounts. The
-// venue also holds the commission on each purchase. The division truncates so
-// the combined orders and commission can never round up past Total.
-func (s Spec) budget() decimal.Decimal {
+// budget is the cash a buy ladder of the given number of orders may turn into
+// order amounts. The venue also holds the commission on each purchase. The
+// count is the one left after tick rounding merged prices, the same one the
+// commitment is counted with, so no cent is kept for an order never placed.
+// The division truncates so the combined orders and commission can never
+// round up past Total.
+func (s Spec) budget(orders int) decimal.Decimal {
 	if s.Side != market.Buy {
 		return s.Total
 	}
-	cash := s.Total.Sub(s.Fee.PerOrder.Mul(decimal.NewFromInt(int64(s.Rungs))))
+	cash := s.Total.Sub(s.Fee.PerOrder.Mul(decimal.NewFromInt(int64(orders))))
 	if cash.Sign() <= 0 {
 		return decimal.Zero
 	}
@@ -280,7 +283,7 @@ func size(spec Spec, prices []decimal.Decimal) ([]Rung, error) {
 	if spec.Side == market.Sell {
 		sizeSell(spec, rungs, totalWeight)
 	} else {
-		budget := spec.budget()
+		budget := spec.budget(len(rungs))
 		spent := decimal.Zero
 		for i := range rungs {
 			weight := decimal.NewFromInt(spec.Weight.part(i, len(rungs)))

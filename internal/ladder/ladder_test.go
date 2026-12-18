@@ -514,8 +514,31 @@ func TestTossBuyReservesTheCommissionAndACentPerOrder(t *testing.T) {
 	}
 }
 
-// The reserve per order counts every requested order, so a budget too small to
-// cover it leaves nothing to spend rather than a negative amount.
+// Prices that tick rounding merged are one order, so the amount kept per
+// order is kept only for the orders actually placed and the rest is spent.
+func TestPerOrderReserveCountsMergedOrdersOnce(t *testing.T) {
+	spec := Spec{
+		Venue: market.Upbit, Symbol: "KRW-BTC", Side: market.Buy,
+		Base:     dec(t, "150000000"), // tick is 1,000 KRW up here
+		StartPct: dec(t, "0.0001"), EndPct: dec(t, "0.0002"),
+		Rungs: 20, Total: dec(t, "1000000"),
+		Fee: Charge{Rate: dec(t, "0.0005"), PerOrder: dec(t, "100")},
+	}
+	plan := mustBuild(t, spec)
+	if plan.Merged() == 0 {
+		t.Fatal("호가 병합이 일어나지 않아 확인할 수 없습니다")
+	}
+	if plan.Commitment().GreaterThan(spec.Total) {
+		t.Errorf("잠기는 금액 %s가 예산 %s를 넘습니다", plan.Commitment(), spec.Total)
+	}
+	// Quantities are fine enough here that only rounding dust stays unspent.
+	if idle := spec.Total.Sub(plan.Commitment()); idle.GreaterThan(dec(t, "10")) {
+		t.Errorf("병합된 주문 몫까지 남겨 %s원이 쓰이지 않았습니다", idle)
+	}
+}
+
+// A budget too small to cover the reserve per order leaves nothing to spend
+// rather than a negative amount.
 func TestPerOrderReserveLargerThanTheBudgetBuildsNothing(t *testing.T) {
 	spec := buySpec(t)
 	spec.Fee = Charge{PerOrder: dec(t, "300000")}
